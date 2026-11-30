@@ -28,6 +28,7 @@ final class Clan {
     boolean friendlyFire = false;
     Location home;
     int kills;
+    int wins;
     long created = System.currentTimeMillis();
 
     Clan(String name, String tag, UUID owner) {

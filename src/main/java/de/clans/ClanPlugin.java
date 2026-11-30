@@ -16,6 +16,9 @@ import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabExecutor;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
+import org.bukkit.boss.BossBar;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -59,7 +62,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     private static final Pattern TAG = Pattern.compile("[A-Za-z0-9]{2,5}");
 
     private static final List<String> SUBS = Arrays.asList(
-            "help", "create", "disband", "invite", "invites", "accept", "deny", "leave", "kick", "promote",
+            "help", "menu", "fight", "create", "disband", "invite", "invites", "accept", "deny", "leave", "kick", "promote",
             "demote", "transfer", "sethome", "home", "delhome", "settings", "info", "list", "members", "chat",
             "rename", "tag", "description", "motd", "join", "top");
 
@@ -71,7 +74,25 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     private final Map<UUID, BukkitTask> warmups = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<UUID, String> pendingTransfer = new HashMap<>();
+    private final Map<String, Fight> fights = new HashMap<>();
+    /** Ziel-Clan-Schlüssel -> (Herausforderer-Schlüssel -> Ablaufzeit) */
+    private final Map<String, Map<String, Long>> challenges = new HashMap<>();
     private File dataFile;
+
+    private static final class Fight {
+        Clan a;
+        Clan b;
+        int sa;
+        int sb;
+        long end;
+        long total;
+        BossBar bar;
+        BukkitTask task;
+    }
+
+    Clan clanOf(UUID u) {
+        return byPlayer.get(u);
+    }
 
     // ------------------------------------------------------------------
     // Start / Stop
@@ -91,11 +112,20 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             getCommand("cc").setExecutor(this);
             getCommand("cc").setTabCompleter(this);
         }
+        if (Bukkit.getPluginManager().getPlugin("PlaceholderAPI") != null) {
+            new ClanExpansion(this).register();
+            getLogger().info("PlaceholderAPI gefunden: %clan_...% Platzhalter aktiv.");
+        }
         getLogger().info(clans.size() + " Clans geladen.");
     }
 
     @Override
     public void onDisable() {
+        for (Fight f : new ArrayList<>(fights.values())) {
+            if (f.task != null) f.task.cancel();
+            if (f.bar != null) f.bar.removeAll();
+        }
+        fights.clear();
         save();
     }
 
@@ -121,6 +151,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
                 c.open = s.getBoolean("open", false);
                 c.friendlyFire = s.getBoolean("friendly-fire", false);
                 c.kills = s.getInt("kills", 0);
+                c.wins = s.getInt("wins", 0);
                 c.created = s.getLong("created", System.currentTimeMillis());
                 ConfigurationSection h = s.getConfigurationSection("home");
                 if (h != null) {
@@ -161,6 +192,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             y.set(p + "open", c.open);
             y.set(p + "friendly-fire", c.friendlyFire);
             y.set(p + "kills", c.kills);
+            y.set(p + "wins", c.wins);
             y.set(p + "created", c.created);
             if (c.home != null && c.home.getWorld() != null) {
                 y.set(p + "home.world", c.home.getWorld().getName());
@@ -241,6 +273,9 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     }
 
     private void removeClan(Clan c) {
+        Fight fl = fights.get(c.key());
+        if (fl != null) endFight(fl, fl.a == c ? fl.b : fl.a, c.name + " wurde aufgelöst");
+        challenges.remove(c.key());
         clans.remove(c.key());
         for (UUID u : new ArrayList<>(c.members.keySet())) {
             byPlayer.remove(u);
@@ -260,6 +295,10 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
                 return true;
             }
             chat(p, args);
+            return true;
+        }
+        if (args.length == 0 && sender instanceof Player mp) {
+            openMenu(mp);
             return true;
         }
         if (args.length == 0 || args[0].equalsIgnoreCase("help")) {
@@ -301,6 +340,8 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
         }
 
         switch (sub) {
+            case "menu", "gui" -> openMenu(p);
+            case "fight", "war" -> fightCmd(p, rest);
             case "create" -> create(p, rest);
             case "disband" -> disband(p, rest);
             case "invite" -> invite(p, rest);
@@ -338,6 +379,8 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     private void help(CommandSender s) {
         s.sendMessage(color("&8&m          &r &6&lClan-Befehle &8&m          "));
         String[][] h = {
+                {"", "Menü öffnen (auch /clan menu)"},
+                {"fight <Clan> | accept | deny | stop | status", "Clan-Kampf"},
                 {"create <Name> [Tag]", "Clan gründen"},
                 {"disband", "Clan auflösen (Leader)"},
                 {"invite <Spieler>", "Spieler einladen"},
@@ -563,6 +606,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             err(p, "Der Leader kann nicht gehen. Nutze &e/clan transfer &coder &e/clan disband&c.");
             return;
         }
+        hideBar(c, p);
         c.members.remove(p.getUniqueId());
         byPlayer.remove(p.getUniqueId());
         chatToggle.remove(p.getUniqueId());
@@ -600,6 +644,8 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             err(p, "Du darfst diesen Spieler nicht kicken.");
             return;
         }
+        Player kicked = Bukkit.getPlayer(t);
+        if (kicked != null) hideBar(c, kicked);
         c.members.remove(t);
         byPlayer.remove(t);
         chatToggle.remove(t);
@@ -762,7 +808,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
         s.sendMessage(color("&7Leader: &f" + nameOf(c.owner)));
         s.sendMessage(color("&7Mitglieder: &f" + c.members.size() + "&7/" + getConfig().getInt("max-members", 20)
                 + " &8(&a" + online + " online&8)"));
-        s.sendMessage(color("&7Kills: &f" + c.kills));
+        s.sendMessage(color("&7Kills: &f" + c.kills + " &8| &7Kampf-Siege: &f" + c.wins));
         s.sendMessage(color("&7Beitritt: " + (c.open ? "&aoffen" : "&cnur mit Einladung")
                 + " &8| &7Friendly Fire: " + (c.friendlyFire ? "&can" : "&aaus")));
         s.sendMessage(color("&7Home: " + (c.home == null ? "&cnicht gesetzt" : "&agesetzt")));
@@ -921,11 +967,12 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     }
 
     // ------------------------------------------------------------------
-    // Einstellungen (Menü)
+    // Menüs
     // ------------------------------------------------------------------
 
-    private static final class SettingsHolder implements InventoryHolder {
+    private static final class Menu implements InventoryHolder {
         private Inventory inv;
+        private final Map<Integer, java.util.function.Consumer<InventoryClickEvent>> actions = new HashMap<>();
 
         @Override
         public Inventory getInventory() {
@@ -938,10 +985,226 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
         ItemMeta meta = it.getItemMeta();
         meta.setDisplayName(color(name));
         List<String> l = new ArrayList<>();
-        for (String s : lore) l.add(color(s));
+        for (String x : lore) l.add(color(x));
         meta.setLore(l);
         it.setItemMeta(meta);
         return it;
+    }
+
+    private ItemStack head(UUID u, String name, String... lore) {
+        ItemStack it = new ItemStack(Material.PLAYER_HEAD);
+        org.bukkit.inventory.meta.SkullMeta meta = (org.bukkit.inventory.meta.SkullMeta) it.getItemMeta();
+        meta.setOwningPlayer(Bukkit.getOfflinePlayer(u));
+        meta.setDisplayName(color(name));
+        List<String> l = new ArrayList<>();
+        for (String x : lore) l.add(color(x));
+        meta.setLore(l);
+        it.setItemMeta(meta);
+        return it;
+    }
+
+    private Menu menu(int rows, String title) {
+        Menu m = new Menu();
+        m.inv = Bukkit.createInventory(m, rows * 9, color(title));
+        ItemStack pane = item(Material.GRAY_STAINED_GLASS_PANE, " ");
+        for (int i = 0; i < rows * 9; i++) m.inv.setItem(i, pane);
+        return m;
+    }
+
+    private void set(Menu m, int slot, ItemStack it, java.util.function.Consumer<InventoryClickEvent> action) {
+        m.inv.setItem(slot, it);
+        if (action != null) m.actions.put(slot, action);
+    }
+
+    private void later(Runnable r) {
+        Bukkit.getScheduler().runTask(this, r);
+    }
+
+    private void back(Menu m, int slot, Player p) {
+        set(m, slot, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+    }
+
+    /** Hauptmenü: ohne Clan die Start-Ansicht, sonst das Clan-Menü. */
+    private void openMenu(Player p) {
+        Clan c = byPlayer.get(p.getUniqueId());
+        if (c == null) {
+            openNoClan(p);
+            return;
+        }
+        boolean lead = c.isLead(p.getUniqueId());
+        boolean owner = c.owner.equals(p.getUniqueId());
+        int online = 0;
+        for (UUID u : c.members.keySet()) if (Bukkit.getPlayer(u) != null) online++;
+        Menu m = menu(4, "&6&l" + c.name + " &8[&e" + c.tag + "&8]");
+
+        set(m, 10, item(Material.PLAYER_HEAD, "&eMitglieder", "&7" + c.members.size() + " Mitglieder, &a" + online + " online", "", "&eKlicken zum Öffnen"),
+                e -> later(() -> openMembers(p)));
+        set(m, 11, item(lead ? Material.WRITABLE_BOOK : Material.GRAY_DYE, "&eSpieler einladen",
+                lead ? "&7Wähle einen Online-Spieler." : "&cNur Leader/Co-Leader.", "", lead ? "&eKlicken zum Öffnen" : ""),
+                lead ? e -> later(() -> openInvite(p)) : null);
+        set(m, 12, item(Material.RED_BED, "&eClan-Home",
+                c.home == null ? "&cNoch nicht gesetzt." : "&aGesetzt.", "", "&eKlick: &7Teleportieren",
+                lead ? "&eShift-Klick: &7Home hier setzen" : ""),
+                e -> {
+                    if (e.isShiftClick() && lead) {
+                        setHome(p);
+                        later(() -> openMenu(p));
+                    } else {
+                        later(p::closeInventory);
+                        later(() -> home(p));
+                    }
+                });
+        set(m, 13, item(Material.BOOK, "&eClan-Infos",
+                "&7Leader: &f" + nameOf(c.owner), "&7Kills: &f" + c.kills,
+                "&7Beitritt: " + (c.open ? "&aoffen" : "&cnur Einladung"),
+                "&7Friendly Fire: " + (c.friendlyFire ? "&can" : "&aaus"),
+                c.description.isEmpty() ? "" : "&7" + c.description), null);
+        set(m, 14, item(Material.GOLDEN_SWORD, "&eTop-Clans", "&7Rangliste nach Kills.", "", "&eKlicken zum Öffnen"),
+                e -> later(() -> openTop(p)));
+        boolean chatOn = chatToggle.contains(p.getUniqueId());
+        set(m, 15, item(chatOn ? Material.LIME_DYE : Material.PAPER, "&eClan-Chat: " + (chatOn ? "&aan" : "&caus"),
+                "&7An: alles, was du schreibst,", "&7sehen nur Clan-Mitglieder.", "", "&eKlicken zum Wechseln"),
+                e -> {
+                    chat(p, new String[0]);
+                    later(() -> openMenu(p));
+                });
+        set(m, 16, item(lead ? Material.COMPARATOR : Material.GRAY_DYE, "&eEinstellungen",
+                lead ? "&7Beitritt, Friendly Fire, Home." : "&cNur Leader/Co-Leader.", "", lead ? "&eKlicken zum Öffnen" : ""),
+                lead ? e -> later(() -> openSettings(p)) : null);
+        Fight cf = fights.get(c.key());
+        set(m, 22, item(lead ? Material.DIAMOND_SWORD : Material.GRAY_DYE, "&cClan-Kampf",
+                cf != null ? "&c⚔ Kampf läuft: &f" + cf.sa + " &8: &f" + cf.sb : (lead ? "&7Fordere einen anderen Clan heraus." : "&cNur Leader/Co-Leader."),
+                "", lead ? "&eKlicken zum Öffnen" : ""),
+                lead ? e -> later(() -> openFight(p)) : null);
+        set(m, 31, item(Material.RED_WOOL, owner ? "&cLeader kann nicht gehen" : "&cClan verlassen",
+                owner ? "&7Übergib erst mit /clan transfer." : "&7Shift-Klick zum Bestätigen."),
+                owner ? null : e -> {
+                    if (!e.isShiftClick()) return;
+                    later(p::closeInventory);
+                    later(() -> leave(p));
+                });
+        set(m, 35, item(Material.BARRIER, "&cSchließen"), e -> later(p::closeInventory));
+        p.openInventory(m.inv);
+    }
+
+    private void openNoClan(Player p) {
+        Menu m = menu(3, "&6&lClans");
+        set(m, 10, item(Material.NAME_TAG, "&aClan gründen", "&7Gib im Chat ein:", "&e/clan create <Name> [Tag]", "", "&eKlicken zum Schließen"),
+                e -> {
+                    later(p::closeInventory);
+                    later(() -> msg(p, "Gründe deinen Clan mit &e/clan create <Name> [Tag]"));
+                });
+        set(m, 13, item(Material.BOOK, "&eMeine Einladungen", "&7" + validInvites(p.getUniqueId()).size() + " offen", "", "&eKlicken zum Öffnen"),
+                e -> later(() -> openClanList(p, true)));
+        set(m, 16, item(Material.OAK_DOOR, "&eOffene Clans", "&7Clans, denen du direkt", "&7beitreten kannst.", "", "&eKlicken zum Öffnen"),
+                e -> later(() -> openClanList(p, false)));
+        set(m, 22, item(Material.BARRIER, "&cSchließen"), e -> later(p::closeInventory));
+        p.openInventory(m.inv);
+    }
+
+    private void openClanList(Player p, boolean invitesOnly) {
+        Menu m = menu(6, invitesOnly ? "&6&lMeine Einladungen" : "&6&lOffene Clans");
+        List<Clan> l = new ArrayList<>();
+        if (invitesOnly) l.addAll(validInvites(p.getUniqueId()));
+        else for (Clan c : clans.values()) if (c.open) l.add(c);
+        l.sort((x, y) -> Integer.compare(y.members.size(), x.members.size()));
+        int slot = 0;
+        for (Clan c : l) {
+            if (slot >= 45) break;
+            final Clan target = c;
+            set(m, slot++, item(Material.SHIELD, "&e" + c.name + " &8[&7" + c.tag + "&8]",
+                    "&7Leader: &f" + nameOf(c.owner), "&7Mitglieder: &f" + c.members.size(),
+                    c.description.isEmpty() ? "" : "&7" + c.description, "", "&eKlicken zum Beitreten"),
+                    e -> {
+                        later(p::closeInventory);
+                        later(() -> {
+                            if (byPlayer.containsKey(p.getUniqueId())) err(p, "Du bist schon in einem Clan.");
+                            else if (!invitesOnly && !target.open) err(p, "Dieser Clan ist nicht mehr offen.");
+                            else joinClan(p, target);
+                        });
+                    });
+        }
+        if (l.isEmpty()) set(m, 22, item(Material.BARRIER, invitesOnly ? "&cKeine Einladungen" : "&cKeine offenen Clans"), null);
+        set(m, 49, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+        p.openInventory(m.inv);
+    }
+
+    private void openMembers(Player p) {
+        Clan c = byPlayer.get(p.getUniqueId());
+        if (c == null) {
+            openMenu(p);
+            return;
+        }
+        boolean owner = c.owner.equals(p.getUniqueId());
+        boolean lead = c.isLead(p.getUniqueId());
+        Menu m = menu(6, "&6Mitglieder &8» &0" + c.name);
+        List<Map.Entry<UUID, Role>> l = new ArrayList<>(c.members.entrySet());
+        l.sort((x, y) -> x.getValue().compareTo(y.getValue()));
+        int slot = 0;
+        for (Map.Entry<UUID, Role> en : l) {
+            if (slot >= 45) break;
+            final UUID u = en.getKey();
+            final String name = nameOf(u);
+            boolean on = Bukkit.getPlayer(u) != null;
+            List<String> lore = new ArrayList<>();
+            lore.add("&7Rang: &f" + en.getValue().label);
+            lore.add(on ? "&aOnline" : "&7Offline");
+            if (lead) {
+                lore.add("");
+                if (owner && en.getValue() == Role.MEMBER) lore.add("&eLinksklick: &7zum Co-Leader machen");
+                if (owner && en.getValue() == Role.ADMIN) lore.add("&eRechtsklick: &7Co-Leader entfernen");
+                if (en.getValue() != Role.OWNER && !u.equals(p.getUniqueId())) lore.add("&eShift-Rechtsklick: &cKicken");
+            }
+            set(m, slot++, head(u, (on ? "&a" : "&7") + name, lore.toArray(new String[0])), e -> {
+                if (!lead) return;
+                if (e.getClick() == org.bukkit.event.inventory.ClickType.LEFT) promote(p, new String[]{name}, true);
+                else if (e.getClick() == org.bukkit.event.inventory.ClickType.RIGHT) promote(p, new String[]{name}, false);
+                else if (e.getClick() == org.bukkit.event.inventory.ClickType.SHIFT_RIGHT) kick(p, new String[]{name});
+                else return;
+                later(() -> openMembers(p));
+            });
+        }
+        set(m, 49, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+        p.openInventory(m.inv);
+    }
+
+    private void openInvite(Player p) {
+        Clan c = byPlayer.get(p.getUniqueId());
+        if (c == null || !c.isLead(p.getUniqueId())) {
+            openMenu(p);
+            return;
+        }
+        Menu m = menu(6, "&6Spieler einladen");
+        int slot = 0;
+        for (Player o : Bukkit.getOnlinePlayers()) {
+            if (slot >= 45) break;
+            if (byPlayer.containsKey(o.getUniqueId())) continue;
+            final String name = o.getName();
+            set(m, slot++, head(o.getUniqueId(), "&e" + name, "&7Kein Clan.", "", "&eKlicken zum Einladen"), e -> {
+                invite(p, new String[]{name});
+                later(() -> openInvite(p));
+            });
+        }
+        if (slot == 0) set(m, 22, item(Material.BARRIER, "&cKein Spieler ohne Clan online"), null);
+        set(m, 49, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+        p.openInventory(m.inv);
+    }
+
+    private void openTop(Player p) {
+        Menu m = menu(4, "&6&lTop-Clans");
+        List<Clan> l = new ArrayList<>(clans.values());
+        l.sort((x, y) -> Integer.compare(y.kills, x.kills));
+        Material[] mats = {Material.GOLD_BLOCK, Material.IRON_BLOCK, Material.COPPER_BLOCK};
+        int slot = 0;
+        for (Clan c : l) {
+            if (slot >= 27) break;
+            set(m, slot, item(slot < 3 ? mats[slot] : Material.STONE, "&e#" + (slot + 1) + " &f" + c.name + " &8[&7" + c.tag + "&8]",
+                    "&7Kills: &c" + c.kills, "&7Mitglieder: &f" + c.members.size()), null);
+            slot++;
+        }
+        if (l.isEmpty()) set(m, 13, item(Material.BARRIER, "&cNoch keine Clans"), null);
+        set(m, 31, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+        p.openInventory(m.inv);
     }
 
     private void settings(Player p) {
@@ -954,69 +1217,317 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             err(p, "Nur Leader und Co-Leader dürfen die Einstellungen ändern.");
             return;
         }
-        render(p, c);
+        openSettings(p);
     }
 
-    private void render(Player p, Clan c) {
-        SettingsHolder h = new SettingsHolder();
-        Inventory inv = Bukkit.createInventory(h, 27, color("&6Clan &8» &0" + c.name));
-        h.inv = inv;
-        ItemStack pane = item(Material.GRAY_STAINED_GLASS_PANE, " ");
-        for (int i = 0; i < 27; i++) inv.setItem(i, pane);
-        inv.setItem(10, item(c.open ? Material.LIME_DYE : Material.GRAY_DYE, "&eBeitritt: " + (c.open ? "&aoffen" : "&cnur Einladung"),
-                "&7Offen: jeder kann mit", "&7/clan join beitreten.", "", "&eKlicken zum Wechseln"));
-        inv.setItem(12, item(c.friendlyFire ? Material.IRON_SWORD : Material.SHIELD, "&eFriendly Fire: " + (c.friendlyFire ? "&can" : "&aaus"),
-                "&7An: Clan-Mitglieder können", "&7sich gegenseitig schlagen.", "", "&eKlicken zum Wechseln"));
-        inv.setItem(14, item(Material.RED_BED, "&eClan-Home setzen", "&7Setzt das Home auf deine", "&7aktuelle Position.", "", "&eKlicken zum Setzen"));
-        inv.setItem(16, item(Material.BARRIER, "&cClan-Home löschen", c.home == null ? "&7Kein Home gesetzt." : "&7Entfernt das aktuelle Home.", "", "&eKlicken zum Löschen"));
-        inv.setItem(22, item(Material.OAK_DOOR, "&7Schließen"));
-        p.openInventory(inv);
+    private void openSettings(Player p) {
+        Clan c = byPlayer.get(p.getUniqueId());
+        if (c == null || !c.isLead(p.getUniqueId())) {
+            openMenu(p);
+            return;
+        }
+        Menu m = menu(3, "&6Clan &8» &0Einstellungen");
+        set(m, 10, item(c.open ? Material.LIME_DYE : Material.GRAY_DYE, "&eBeitritt: " + (c.open ? "&aoffen" : "&cnur Einladung"),
+                "&7Offen: jeder kann mit", "&7/clan join beitreten.", "", "&eKlicken zum Wechseln"), e -> {
+            c.open = !c.open;
+            save();
+            later(() -> openSettings(p));
+        });
+        set(m, 12, item(c.friendlyFire ? Material.IRON_SWORD : Material.SHIELD, "&eFriendly Fire: " + (c.friendlyFire ? "&can" : "&aaus"),
+                "&7An: Clan-Mitglieder können", "&7sich gegenseitig schlagen.", "", "&eKlicken zum Wechseln"), e -> {
+            c.friendlyFire = !c.friendlyFire;
+            save();
+            tell(c, "Friendly Fire ist jetzt " + (c.friendlyFire ? "&can" : "&aaus") + "&7.");
+            later(() -> openSettings(p));
+        });
+        set(m, 14, item(Material.RED_BED, "&eClan-Home setzen", "&7Setzt das Home auf deine", "&7aktuelle Position.", "", "&eKlicken zum Setzen"), e -> {
+            setHome(p);
+            later(() -> openSettings(p));
+        });
+        set(m, 16, item(Material.BARRIER, "&cClan-Home löschen", c.home == null ? "&7Kein Home gesetzt." : "&7Entfernt das aktuelle Home.", "", "&eKlicken zum Löschen"), e -> {
+            delHome(p);
+            later(() -> openSettings(p));
+        });
+        set(m, 22, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+        p.openInventory(m.inv);
     }
 
     @EventHandler
     public void onClick(InventoryClickEvent e) {
-        if (!(e.getInventory().getHolder() instanceof SettingsHolder)) return;
+        if (!(e.getInventory().getHolder() instanceof Menu menu)) return;
         e.setCancelled(true);
-        if (!(e.getWhoClicked() instanceof Player p)) return;
+        if (!(e.getWhoClicked() instanceof Player)) return;
         if (e.getClickedInventory() == null || e.getClickedInventory() != e.getInventory()) return;
-        Clan c = byPlayer.get(p.getUniqueId());
-        if (c == null || !c.isLead(p.getUniqueId())) {
-            p.closeInventory();
-            return;
-        }
-        int slot = e.getRawSlot();
-        switch (slot) {
-            case 10 -> {
-                c.open = !c.open;
-                save();
-                render(p, c);
-            }
-            case 12 -> {
-                c.friendlyFire = !c.friendlyFire;
-                save();
-                render(p, c);
-                tell(c, "Friendly Fire ist jetzt " + (c.friendlyFire ? "&can" : "&aaus") + "&7.");
-            }
-            case 14 -> {
-                c.home = p.getLocation().clone();
-                save();
-                render(p, c);
-                tell(c, "&e" + p.getName() + " &7hat das Clan-Home gesetzt.");
-            }
-            case 16 -> {
-                c.home = null;
-                save();
-                render(p, c);
-            }
-            case 22 -> p.closeInventory();
-            default -> {
-            }
-        }
+        java.util.function.Consumer<InventoryClickEvent> action = menu.actions.get(e.getRawSlot());
+        if (action != null) action.accept(e);
     }
 
     @EventHandler
     public void onDrag(InventoryDragEvent e) {
-        if (e.getInventory().getHolder() instanceof SettingsHolder) e.setCancelled(true);
+        if (e.getInventory().getHolder() instanceof Menu) e.setCancelled(true);
+    }
+
+    // ------------------------------------------------------------------
+    // Clan-Kämpfe
+    // ------------------------------------------------------------------
+
+    private void hideBar(Clan c, Player p) {
+        Fight f = fights.get(c.key());
+        if (f != null && f.bar != null) f.bar.removePlayer(p);
+    }
+
+    private int onlineCount(Clan c) {
+        int n = 0;
+        for (UUID u : c.members.keySet()) if (Bukkit.getPlayer(u) != null) n++;
+        return n;
+    }
+
+    private void fightCmd(Player p, String[] a) {
+        Clan c = byPlayer.get(p.getUniqueId());
+        if (c == null) {
+            err(p, "Du bist in keinem Clan.");
+            return;
+        }
+        String sub = a.length == 0 ? "status" : a[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("status")) {
+            fightStatus(p, c);
+            return;
+        }
+        if (!c.isLead(p.getUniqueId())) {
+            err(p, "Nur Leader und Co-Leader dürfen Kämpfe verwalten.");
+            return;
+        }
+        String[] rest = a.length > 1 ? Arrays.copyOfRange(a, 1, a.length) : new String[0];
+        switch (sub) {
+            case "accept" -> fightAccept(p, c, rest);
+            case "deny" -> fightDeny(p, c, rest);
+            case "stop", "surrender" -> fightStop(p, c);
+            default -> fightChallenge(p, c, a[0]);
+        }
+    }
+
+    private void fightStatus(Player p, Clan c) {
+        Fight f = fights.get(c.key());
+        if (f == null) {
+            msg(p, "Dein Clan kämpft gerade nicht. Fordere einen Clan mit &e/clan fight <Clan> &7heraus.");
+            return;
+        }
+        long left = Math.max(0, (f.end - System.currentTimeMillis()) / 1000L);
+        msg(p, "&c⚔ &e" + f.a.name + " &f" + f.sa + " &8: &f" + f.sb + " &e" + f.b.name + " &8| &7noch &f"
+                + String.format("%d:%02d", left / 60, left % 60));
+    }
+
+    private void fightChallenge(Player p, Clan c, String name) {
+        Clan t = clanByName(name);
+        if (t == null) {
+            err(p, "Diesen Clan gibt es nicht.");
+            return;
+        }
+        if (t == c) {
+            err(p, "Du kannst nicht gegen deinen eigenen Clan kämpfen.");
+            return;
+        }
+        if (fights.containsKey(c.key())) {
+            err(p, "Dein Clan kämpft schon.");
+            return;
+        }
+        if (fights.containsKey(t.key())) {
+            err(p, "Dieser Clan kämpft gerade schon.");
+            return;
+        }
+        if (onlineCount(t) == 0) {
+            err(p, "Aus diesem Clan ist niemand online.");
+            return;
+        }
+        long secs = getConfig().getLong("fight-invite-seconds", 60);
+        challenges.computeIfAbsent(t.key(), k -> new HashMap<>()).put(c.key(), System.currentTimeMillis() + secs * 1000L);
+        tell(c, "&e" + p.getName() + " &7hat den Clan &6" + t.name + " &7zum Kampf herausgefordert.");
+        for (UUID u : t.members.keySet()) {
+            Player m = Bukkit.getPlayer(u);
+            if (m == null || !t.isLead(u)) continue;
+            TextComponent line = new TextComponent(prefix() + color("&c⚔ &7Der Clan &6" + c.name + " &7fordert euch heraus! "));
+            TextComponent yes = new TextComponent(color("&a&l[ANNEHMEN]"));
+            yes.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/clan fight accept " + c.name));
+            yes.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text("Kampf annehmen")));
+            TextComponent no = new TextComponent(color(" &c&l[ABLEHNEN]"));
+            no.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/clan fight deny " + c.name));
+            no.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text("Kampf ablehnen")));
+            line.addExtra(yes);
+            line.addExtra(no);
+            m.spigot().sendMessage(line);
+            m.playSound(m.getLocation(), Sound.EVENT_RAID_HORN, 1f, 1f);
+        }
+    }
+
+    private List<Clan> pendingChallengers(Clan target) {
+        Map<String, Long> m = challenges.get(target.key());
+        List<Clan> out = new ArrayList<>();
+        if (m == null) return out;
+        long now = System.currentTimeMillis();
+        m.entrySet().removeIf(e -> e.getValue() < now || clans.get(e.getKey()) == null);
+        for (String k : m.keySet()) out.add(clans.get(k));
+        return out;
+    }
+
+    private Clan pickChallenger(Player p, Clan c, String[] a) {
+        List<Clan> l = pendingChallengers(c);
+        if (l.isEmpty()) {
+            err(p, "Euer Clan hat keine offenen Herausforderungen.");
+            return null;
+        }
+        if (a.length > 0) {
+            for (Clan x : l) if (x.name.equalsIgnoreCase(a[0])) return x;
+            err(p, "Von diesem Clan gibt es keine Herausforderung.");
+            return null;
+        }
+        if (l.size() == 1) return l.get(0);
+        err(p, "Es gibt mehrere Herausforderungen. Nutze &e/clan fight accept <Clan>&c.");
+        return null;
+    }
+
+    private void fightAccept(Player p, Clan c, String[] a) {
+        Clan other = pickChallenger(p, c, a);
+        if (other == null) return;
+        if (fights.containsKey(c.key()) || fights.containsKey(other.key())) {
+            err(p, "Einer der Clans kämpft schon.");
+            return;
+        }
+        startFight(other, c);
+    }
+
+    private void fightDeny(Player p, Clan c, String[] a) {
+        Clan other = pickChallenger(p, c, a);
+        if (other == null) return;
+        Map<String, Long> m = challenges.get(c.key());
+        if (m != null) m.remove(other.key());
+        tell(c, "Die Herausforderung von &e" + other.name + " &7wurde abgelehnt.");
+        tell(other, "&e" + c.name + " &7hat euren Kampf abgelehnt.");
+    }
+
+    private void fightStop(Player p, Clan c) {
+        Fight f = fights.get(c.key());
+        if (f == null) {
+            err(p, "Dein Clan kämpft gerade nicht.");
+            return;
+        }
+        endFight(f, f.a == c ? f.b : f.a, c.name + " hat aufgegeben");
+    }
+
+    private void startFight(Clan x, Clan y) {
+        final Fight f = new Fight();
+        f.a = x;
+        f.b = y;
+        f.total = Math.max(1, getConfig().getLong("fight-minutes", 10)) * 60_000L;
+        f.end = System.currentTimeMillis() + f.total;
+        f.bar = Bukkit.createBossBar("", BarColor.RED, BarStyle.SEGMENTED_10);
+        fights.put(x.key(), f);
+        fights.put(y.key(), f);
+        Map<String, Long> m1 = challenges.get(x.key());
+        if (m1 != null) m1.remove(y.key());
+        Map<String, Long> m2 = challenges.get(y.key());
+        if (m2 != null) m2.remove(x.key());
+        updateBar(f);
+        Bukkit.broadcastMessage(prefix() + color("&c⚔ &7Kampf: &6" + x.name + " &7gegen &6" + y.name + " &7- &f"
+                + (f.total / 60000L) + " Minuten&7!"));
+        for (Clan c : new Clan[]{x, y}) {
+            for (UUID u : c.members.keySet()) {
+                Player pl = Bukkit.getPlayer(u);
+                if (pl != null) {
+                    pl.sendTitle(color("&c&l⚔ KAMPF ⚔"), color("&7" + x.name + " &8vs &7" + y.name), 5, 40, 10);
+                    pl.playSound(pl.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.8f, 1f);
+                }
+            }
+        }
+        f.task = Bukkit.getScheduler().runTaskTimer(this, () -> {
+            if (System.currentTimeMillis() >= f.end) {
+                endFight(f, null, "Die Zeit ist um");
+            } else {
+                updateBar(f);
+            }
+        }, 20L, 20L);
+    }
+
+    private void updateBar(Fight f) {
+        if (f.bar == null) return;
+        long left = Math.max(0, f.end - System.currentTimeMillis());
+        long s = left / 1000L;
+        f.bar.setTitle(color("&c⚔ &e" + f.a.name + " &f" + f.sa + " &8: &f" + f.sb + " &e" + f.b.name + " &8| &7"
+                + String.format("%d:%02d", s / 60, s % 60)));
+        f.bar.setProgress(Math.max(0.0, Math.min(1.0, left / (double) f.total)));
+        for (Clan c : new Clan[]{f.a, f.b}) {
+            for (UUID u : c.members.keySet()) {
+                Player pl = Bukkit.getPlayer(u);
+                if (pl != null) f.bar.addPlayer(pl);
+            }
+        }
+    }
+
+    /** @param forcedWinner null = nach Punkten entscheiden (Gleichstand = unentschieden) */
+    private void endFight(Fight f, Clan forcedWinner, String reason) {
+        if (f.task == null && f.bar == null) return;
+        if (f.task != null) f.task.cancel();
+        f.task = null;
+        if (f.bar != null) f.bar.removeAll();
+        f.bar = null;
+        fights.remove(f.a.key());
+        fights.remove(f.b.key());
+        Clan winner = forcedWinner;
+        if (winner == null) winner = f.sa > f.sb ? f.a : (f.sb > f.sa ? f.b : null);
+        String score = "&8[&f" + f.sa + " &8: &f" + f.sb + "&8]";
+        if (winner != null) {
+            winner.wins++;
+            save();
+            Bukkit.broadcastMessage(prefix() + color("&c⚔ &7" + reason + ". Der Clan &6" + winner.name + " &7gewinnt den Kampf gegen &6"
+                    + (winner == f.a ? f.b.name : f.a.name) + " " + score + "&7!"));
+        } else {
+            Bukkit.broadcastMessage(prefix() + color("&c⚔ &7" + reason + ". Der Kampf &6" + f.a.name + " &7gegen &6" + f.b.name
+                    + " &7endet unentschieden " + score + "&7."));
+        }
+    }
+
+    private void openFight(Player p) {
+        Clan c = byPlayer.get(p.getUniqueId());
+        if (c == null || !c.isLead(p.getUniqueId())) {
+            openMenu(p);
+            return;
+        }
+        Menu m = menu(6, "&c&lClan-Kampf");
+        Fight f = fights.get(c.key());
+        if (f != null) {
+            long left = Math.max(0, (f.end - System.currentTimeMillis()) / 1000L);
+            set(m, 22, item(Material.DIAMOND_SWORD, "&c⚔ Kampf läuft",
+                    "&e" + f.a.name + " &f" + f.sa + " &8: &f" + f.sb + " &e" + f.b.name,
+                    "&7noch " + String.format("%d:%02d", left / 60, left % 60)), null);
+            set(m, 31, item(Material.RED_WOOL, "&cAufgeben", "&7Shift-Klick zum Bestätigen."), e -> {
+                if (!e.isShiftClick()) return;
+                later(p::closeInventory);
+                later(() -> fightStop(p, c));
+            });
+        } else {
+            int slot = 0;
+            for (Clan ch : pendingChallengers(c)) {
+                if (slot >= 9) break;
+                final String name = ch.name;
+                set(m, slot++, item(Material.LIME_BANNER, "&a" + ch.name + " &7fordert euch heraus", "", "&eKlicken zum Annehmen"), e -> {
+                    fightAccept(p, c, new String[]{name});
+                    later(p::closeInventory);
+                });
+            }
+            slot = 9;
+            for (Clan o : clans.values()) {
+                if (slot >= 45) break;
+                if (o == c) continue;
+                final String name = o.name;
+                set(m, slot++, item(Material.SHIELD, "&e" + o.name + " &8[&7" + o.tag + "&8]",
+                        "&7Mitglieder: &f" + o.members.size() + " &8(&a" + onlineCount(o) + " online&8)",
+                        "&7Kills: &f" + o.kills + " &8| &7Siege: &f" + o.wins, "", "&eKlicken zum Herausfordern"), e -> {
+                    fightChallenge(p, c, name);
+                    later(p::closeInventory);
+                });
+            }
+        }
+        set(m, 49, item(Material.ARROW, "&7Zurück"), e -> later(() -> openMenu(p)));
+        p.openInventory(m.inv);
     }
 
     // ------------------------------------------------------------------
@@ -1048,6 +1559,16 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
         if (ck != null && ck != cv) {
             ck.kills++;
             save();
+            Fight f = fights.get(ck.key());
+            if (f != null && cv != null && fights.get(cv.key()) == f) {
+                if (f.a == ck) f.sa++;
+                else f.sb++;
+                updateBar(f);
+                String m = "&c⚔ &e" + killer.getName() + " &7(" + ck.name + ") hat &e" + e.getEntity().getName()
+                        + " &7(" + cv.name + ") besiegt! &8[&f" + f.sa + " &8: &f" + f.sb + "&8]";
+                tell(f.a, m);
+                tell(f.b, m);
+            }
         }
     }
 
@@ -1081,6 +1602,8 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     public void onJoin(PlayerJoinEvent e) {
         Clan c = byPlayer.get(e.getPlayer().getUniqueId());
         if (c == null) return;
+        Fight jf = fights.get(c.key());
+        if (jf != null && jf.bar != null) jf.bar.addPlayer(e.getPlayer());
         if (!c.motd.isEmpty()) msg(e.getPlayer(), "&6Clan-MOTD: &f" + c.motd);
         for (UUID u : c.members.keySet()) {
             Player m = Bukkit.getPlayer(u);
@@ -1095,6 +1618,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
         if (t != null) t.cancel();
         Clan c = byPlayer.get(id);
         if (c == null) return;
+        hideBar(c, e.getPlayer());
         for (UUID u : c.members.keySet()) {
             Player m = Bukkit.getPlayer(u);
             if (m != null && !m.equals(e.getPlayer())) msg(m, "&c" + e.getPlayer().getName() + " &7ist offline.");
