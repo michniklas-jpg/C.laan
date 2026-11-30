@@ -7,3 +7,4 @@ name-min: 3
 name-max: 16
 fight-minutes: 10
 fight-invite-seconds: 60
+allow-colors: true

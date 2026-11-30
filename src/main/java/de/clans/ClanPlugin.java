@@ -218,8 +218,23 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     // Hilfen
     // ------------------------------------------------------------------
 
-    private static String color(String s) {
-        return ChatColor.translateAlternateColorCodes('&', s);
+    private static final Pattern HEX = Pattern.compile("&#([A-Fa-f0-9]{6})");
+
+    /** & Farbcodes und &#RRGGBB Hex-Farben. */
+    static String color(String s) {
+        java.util.regex.Matcher m = HEX.matcher(s);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            StringBuilder rep = new StringBuilder("&x");
+            for (char ch : m.group(1).toCharArray()) rep.append('&').append(ch);
+            m.appendReplacement(sb, rep.toString());
+        }
+        m.appendTail(sb);
+        return ChatColor.translateAlternateColorCodes('&', sb.toString());
+    }
+
+    static String strip(String s) {
+        return ChatColor.stripColor(color(s));
     }
 
     private String prefix() {
@@ -257,9 +272,13 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
         return clans.get(name.toLowerCase(Locale.ROOT));
     }
 
+    private String tagValue(String raw) {
+        return raw.contains("&") ? raw : raw.toUpperCase(Locale.ROOT);
+    }
+
     private boolean tagTaken(String tag, Clan except) {
         for (Clan c : clans.values()) {
-            if (c != except && c.tag.equalsIgnoreCase(tag)) return true;
+            if (c != except && strip(c.tag).equalsIgnoreCase(strip(tag))) return true;
         }
         return false;
     }
@@ -426,15 +445,15 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             return;
         }
         String tag = a.length > 1 ? a[1] : a[0].substring(0, Math.min(4, a[0].length()));
-        if (!TAG.matcher(tag).matches()) {
-            err(p, "Das Kürzel braucht 2-5 Buchstaben/Zahlen.");
+        if (!TAG.matcher(strip(tag)).matches()) {
+            err(p, "Das Kürzel braucht 2-5 Buchstaben/Zahlen (Farbcodes mit & sind erlaubt).");
             return;
         }
         if (tagTaken(tag, null)) {
             err(p, "Dieses Kürzel ist schon vergeben.");
             return;
         }
-        Clan c = new Clan(a[0], tag.toUpperCase(Locale.ROOT), p.getUniqueId());
+        Clan c = new Clan(a[0], tagValue(tag), p.getUniqueId());
         clans.put(c.key(), c);
         byPlayer.put(p.getUniqueId(), c);
         save();
@@ -864,7 +883,7 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
     }
 
     private void sendClanChat(Player p, Clan c, String text) {
-        String line = color("&8[&6Clan&8] &e" + p.getName() + " &8» &f") + text;
+        String line = color("&8[&6Clan&8] &e" + p.getName() + " &8» &f") + (getConfig().getBoolean("allow-colors", true) ? color(text) : text);
         for (UUID u : c.members.keySet()) {
             Player m = Bukkit.getPlayer(u);
             if (m != null) m.sendMessage(line);
@@ -905,15 +924,15 @@ public final class ClanPlugin extends JavaPlugin implements Listener, TabExecuto
             err(p, "Nur der Leader kann das Kürzel ändern.");
             return;
         }
-        if (a.length < 1 || !TAG.matcher(a[0]).matches()) {
-            err(p, "/clan tag <2-5 Buchstaben/Zahlen>");
+        if (a.length < 1 || !TAG.matcher(strip(a[0])).matches()) {
+            err(p, "/clan tag <2-5 Buchstaben/Zahlen> (Farbcodes mit & erlaubt, z.B. &6ABC)");
             return;
         }
         if (tagTaken(a[0], c)) {
             err(p, "Dieses Kürzel ist schon vergeben.");
             return;
         }
-        c.tag = a[0].toUpperCase(Locale.ROOT);
+        c.tag = tagValue(a[0]);
         save();
         tell(c, "Das Kürzel ist jetzt &e" + c.tag + "&7.");
     }

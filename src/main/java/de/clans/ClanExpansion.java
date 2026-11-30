@@ -41,11 +41,11 @@ final class ClanExpansion extends PlaceholderExpansion {
             case "name":
                 return c == null ? "Kein Clan" : c.name;
             case "tag":
-                return c == null ? "" : c.tag;
+                return c == null ? "" : ClanPlugin.color(c.tag);
             case "prefix":
-                return c == null ? "" : ChatColor.DARK_GRAY + "[" + ChatColor.YELLOW + c.tag + ChatColor.DARK_GRAY + "] " + ChatColor.RESET;
+                return c == null ? "" : ChatColor.DARK_GRAY + "[" + ChatColor.YELLOW + ClanPlugin.color(c.tag) + ChatColor.DARK_GRAY + "] " + ChatColor.RESET;
             case "suffix":
-                return c == null ? "" : " " + ChatColor.DARK_GRAY + "[" + ChatColor.YELLOW + c.tag + ChatColor.DARK_GRAY + "]";
+                return c == null ? "" : " " + ChatColor.DARK_GRAY + "[" + ChatColor.YELLOW + ClanPlugin.color(c.tag) + ChatColor.DARK_GRAY + "]";
             case "role":
                 return c == null ? "" : c.members.get(player.getUniqueId()).label;
             case "members":
