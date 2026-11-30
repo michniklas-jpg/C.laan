@@ -1,0 +1,18 @@
+name: ClanPlugin
+version: 1.0.0
+main: de.clans.ClanPlugin
+api-version: '1.21'
+description: Clans mit Home, Einladungen, Rängen, Clan-Chat und Einstellungen
+commands:
+  clan:
+    description: Clan-Befehle
+    aliases: [clans]
+    usage: /clan help
+  cc:
+    description: Clan-Chat
+    usage: /cc <Nachricht>
+permissions:
+  clan.use:
+    default: true
+  clan.admin:
+    default: op
