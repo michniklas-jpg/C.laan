@@ -3,7 +3,6 @@ package de.clans;
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import org.bukkit.ChatColor;
 import org.bukkit.OfflinePlayer;
-import org.jetbrains.annotations.NotNull;
 
 /** PlaceholderAPI: %clan_name%, %clan_tag%, %clan_prefix%, %clan_suffix%, %clan_role%, %clan_members%, %clan_kills%, %clan_wins% */
 final class ClanExpansion extends PlaceholderExpansion {
@@ -15,17 +14,17 @@ final class ClanExpansion extends PlaceholderExpansion {
     }
 
     @Override
-    public @NotNull String getIdentifier() {
+    public String getIdentifier() {
         return "clan";
     }
 
     @Override
-    public @NotNull String getAuthor() {
+    public String getAuthor() {
         return "ClanPlugin";
     }
 
     @Override
-    public @NotNull String getVersion() {
+    public String getVersion() {
         return "1.1.0";
     }
 
@@ -35,7 +34,7 @@ final class ClanExpansion extends PlaceholderExpansion {
     }
 
     @Override
-    public String onRequest(OfflinePlayer player, @NotNull String params) {
+    public String onRequest(OfflinePlayer player, String params) {
         if (player == null) return "";
         Clan c = plugin.clanOf(player.getUniqueId());
         switch (params.toLowerCase()) {
